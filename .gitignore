@@ -1,4 +1,7 @@
-# Python
+
+# ==========================================
+# PYTHON
+# ==========================================
 __pycache__/
 *.py[cod]
 *$py.class
@@ -9,43 +12,110 @@ dist/
 *.egg-info/
 .eggs/
 
-# Virtual environments
+# ==========================================
+# VIRTUAL ENVIRONMENTS
+# ==========================================
 venv/
 env/
 .env
-.venv
+.venv/
+ENV/
 
-# TensorFlow / Keras
+# ==========================================
+# TENSORFLOW / KERAS
+# ==========================================
 *.keras
 *.h5
 *.pb
 saved_model/
+.keras/
+.tflite
 
-# Dataset (do NOT commit image data)
+# ==========================================
+# DATASET
+# ==========================================
 dataset/
 dataset_*/
 raw_data/
+datasets/
+data/raw/
+data/processed/
 
-# Model outputs
+# ==========================================
+# MACHINE LEARNING - FEATURE CACHE
+# ==========================================
+features_cache/
+feature_cache/
+cache/
+*.npz
+
+# ==========================================
+# MODEL OUTPUTS
+# ==========================================
 models/*.keras
 models/*.h5
 models/gambar_model_bingung/
+models/checkpoints/
+checkpoints/
+*.weights.h5
 
-# Logs
+# ==========================================
+# LOGS
+# ==========================================
 logs/
 log/
 *.log
 *.tsv
 
-# Jupyter
+# ==========================================
+# JUPYTER NOTEBOOK
+# ==========================================
 .ipynb_checkpoints/
 *.ipynb_tmp
 
-# IDE
+# ==========================================
+# IDE / EDITORS
+# ==========================================
 .vscode/
 .idea/
 *.swp
+*.swo
+*.code-workspace
 
+# ==========================================
 # OS
+# ==========================================
 .DS_Store
 Thumbs.db
+desktop.ini
+
+# ==========================================
+# TEMPORARY FILES
+# ==========================================
+*.tmp
+*.temp
+*.bak
+*.old
+
+# ==========================================
+# TEST / COVERAGE
+# ==========================================
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# ==========================================
+# ENVIRONMENT VARIABLES / SECRETS
+# ==========================================
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ==========================================
+# DISTRIBUTION
+# ==========================================
+pip-wheel-metadata/
+MANIFEST

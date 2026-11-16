@@ -8,7 +8,7 @@ Multi-Feature Image Content Detection system.
 import os
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Union
 
 import cv2
 import numpy as np
@@ -30,23 +30,21 @@ logger = logging.getLogger(__name__)
 
 def build_augmentation_layer(seed: int = SEED) -> keras.Sequential:
     """
-    Build a Keras Sequential augmentation pipeline applied to training images.
+    Build a Keras Sequential appearance-only augmentation pipeline applied to training images.
 
     Augmentations Applied
     ---------------------
-    - RandomRotation    : ±10% rotation
-    - RandomFlip        : horizontal and vertical
-    - RandomZoom        : ±15% zoom
     - RandomContrast    : 20% contrast jitter
     - RandomBrightness  : 20% brightness jitter
     - RandomHue/Sat     : Color variations to prevent color shortcut bias
     - RandomGrayscale   : 20% chance to convert to grayscale to force shape learning
+
+    Note: Geometric transformations (rotation, flip, zoom) are intentionally excluded
+    to maintain strict spatial and coordinate alignment with extracted pose landmarks
+    and localized human crop bounding boxes.
     """
     return keras.Sequential(
         [
-            keras.layers.RandomRotation(factor=0.1, seed=seed),
-            keras.layers.RandomFlip(mode="horizontal_and_vertical", seed=seed),
-            keras.layers.RandomZoom(height_factor=0.15, width_factor=0.15, seed=seed),
             keras.layers.RandomContrast(factor=0.2, seed=seed),
             keras.layers.RandomBrightness(factor=0.2, seed=seed),
             keras.layers.Lambda(
@@ -66,7 +64,7 @@ def build_augmentation_layer(seed: int = SEED) -> keras.Sequential:
                 name="random_grayscale",
             ),
         ],
-        name="data_augmentation",
+        name="appearance_data_augmentation",
     )
 
 
@@ -74,6 +72,9 @@ class DatasetLoader:
     """
     Dataset loader producing multi-input tuples:
     ({"input_global": ..., "input_human": ..., "input_pose": ..., "has_human": ..., "has_pose": ...}, y)
+
+    Supports both precomputed high-speed offline feature caching (.npz) and dynamic
+    fallback loading.
     """
 
     def __init__(
@@ -82,11 +83,17 @@ class DatasetLoader:
         image_size: Tuple[int, int] = IMAGE_SIZE,
         batch_size: int = BATCH_SIZE,
         seed: int = SEED,
+        cache_dir: Optional[Union[str, Path]] = None,
+        use_cache: bool = True,
     ) -> None:
         self.dataset_dir = Path(dataset_dir)
         self.image_size = image_size
         self.batch_size = batch_size
         self.seed = seed
+        self.use_cache = use_cache
+
+        base_project_dir = Path(__file__).resolve().parent.parent
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else (base_project_dir / "features_cache")
 
         self._train_labels: Optional[np.ndarray] = None
         self._class_names: List[str] = CLASS_NAMES
@@ -94,9 +101,10 @@ class DatasetLoader:
 
         self._validate_directory_structure()
         logger.info(
-            "DatasetLoader initialised | dir=%s | image_size=%s | batch=%d",
+            "DatasetLoader initialised | dir=%s | cache_dir=%s | use_cache=%s | batch=%d",
             self.dataset_dir,
-            self.image_size,
+            self.cache_dir,
+            self.use_cache,
             self.batch_size,
         )
 
@@ -164,6 +172,87 @@ class DatasetLoader:
             one_hot,
         )
 
+    def precompute_cache(self, split: str, force: bool = False) -> Path:
+        """
+        Precompute and cache all extracted human appearances, pose keypoints,
+        and relationship vectors to disk (.npz) for high-speed training.
+        """
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = self.cache_dir / f"{split}_features.npz"
+        if cache_file.exists() and not force:
+            logger.info("Cache already exists for '%s' at %s", split, cache_file)
+            return cache_file
+
+        split_dir = self.dataset_dir / split
+        file_paths = []
+        labels = []
+        valid_exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+        for cls_idx, cls_name in enumerate(self._class_names):
+            cls_dir = split_dir / cls_name
+            if cls_dir.exists():
+                for p in sorted(cls_dir.iterdir()):
+                    if p.is_file() and p.suffix.lower() in valid_exts:
+                        file_paths.append(str(p.resolve()))
+                        labels.append(cls_idx)
+
+        total = len(file_paths)
+        logger.info("Precomputing features for split='%s' (%d images)...", split, total)
+
+        global_images = np.zeros((total, *self.image_size, 3), dtype=np.uint8)
+        human_crops = np.zeros((total, *self.image_size, 3), dtype=np.uint8)
+        pose_rel_vectors = np.zeros((total, TOTAL_POSE_REL_DIM), dtype=np.float32)
+        has_humans = np.zeros((total, 1), dtype=np.float32)
+        has_poses = np.zeros((total, 1), dtype=np.float32)
+
+        try:
+            from tqdm import tqdm
+            iterator = tqdm(enumerate(zip(file_paths, labels)), total=total, desc=f"Caching {split}")
+        except ImportError:
+            iterator = enumerate(zip(file_paths, labels))
+
+        for idx, (path_str, lbl) in iterator:
+            img_bgr = cv2.imread(path_str)
+            if img_bgr is None:
+                continue
+            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            img_resized = cv2.resize(img_rgb, (self.image_size[1], self.image_size[0]))
+            global_images[idx] = img_resized
+
+            img_float = img_resized.astype(np.float32) / 255.0
+            analysis = self.human_analyzer.analyze(img_float)
+
+            crop_uint8 = np.clip(analysis["human_crop"] * 255.0, 0, 255).astype(np.uint8)
+            human_crops[idx] = crop_uint8
+            pose_rel_vectors[idx] = analysis["pose_rel_vector"]
+            has_humans[idx] = [analysis["has_human"]]
+            has_poses[idx] = [analysis["has_pose"]]
+
+        np.savez_compressed(
+            str(cache_file),
+            file_paths=np.array(file_paths),
+            labels=np.array(labels, dtype=np.int32),
+            global_images=global_images,
+            human_crops=human_crops,
+            pose_rel_vectors=pose_rel_vectors,
+            has_humans=has_humans,
+            has_poses=has_poses,
+        )
+        logger.info(
+            "Saved feature cache for '%s' to %s (size: %.2f MB)",
+            split,
+            cache_file,
+            cache_file.stat().st_size / (1024 * 1024),
+        )
+        return cache_file
+
+    def precompute_all_caches(self, force: bool = False) -> Dict[str, Path]:
+        """Precompute features for train, validation, and test splits."""
+        results = {}
+        for split in ["train", "validation", "test"]:
+            results[split] = self.precompute_cache(split, force=force)
+        return results
+
     def _load_split(
         self,
         split: str,
@@ -172,7 +261,57 @@ class DatasetLoader:
     ) -> tf.data.Dataset:
         """
         Load a single dataset split into a multi-input tf.data.Dataset.
+        Uses cached .npz features if available; otherwise falls back to dynamic worker.
         """
+        cache_file = self.cache_dir / f"{split}_features.npz"
+        if self.use_cache and cache_file.exists():
+            logger.info("Loading split='%s' from high-speed cache: %s", split, cache_file)
+            data = np.load(str(cache_file), allow_pickle=True)
+            labels = data["labels"]
+            if split == "train":
+                self._train_labels = np.array(labels, dtype=np.int32)
+
+            one_hot = tf.one_hot(labels, depth=self.num_classes)
+            inputs_dict = {
+                "input_global": data["global_images"],
+                "input_human": data["human_crops"],
+                "input_pose": data["pose_rel_vectors"],
+                "has_human": data["has_humans"],
+                "has_pose": data["has_poses"],
+            }
+
+            AUTOTUNE = tf.data.AUTOTUNE
+            ds = tf.data.Dataset.from_tensor_slices((inputs_dict, one_hot))
+
+            def normalize_inputs(inputs, y):
+                inputs["input_global"] = tf.cast(inputs["input_global"], tf.float32) / 255.0
+                inputs["input_human"] = tf.cast(inputs["input_human"], tf.float32) / 255.0
+                return inputs, y
+
+            ds = ds.map(normalize_inputs, num_parallel_calls=AUTOTUNE)
+
+            if shuffle:
+                ds = ds.shuffle(buffer_size=min(len(labels), 10000), seed=self.seed)
+
+            if augment:
+                aug_layer = build_augmentation_layer(self.seed)
+
+                def aug_fn(inputs, y):
+                    inputs["input_global"] = aug_layer(inputs["input_global"], training=True)
+                    inputs["input_human"] = aug_layer(inputs["input_human"], training=True)
+                    return inputs, y
+
+                ds = ds.map(aug_fn, num_parallel_calls=AUTOTUNE)
+
+            ds = ds.batch(self.batch_size).prefetch(buffer_size=AUTOTUNE)
+            logger.info("Successfully loaded split='%s' from cache with %d samples.", split, len(labels))
+            return ds
+
+        logger.info(
+            "Cache not found for split='%s' at %s. Falling back to dynamic pipeline. (Run precompute_cache to accelerate training 10x-20x)",
+            split,
+            cache_file,
+        )
         split_dir = self.dataset_dir / split
         file_paths: List[str] = []
         labels: List[int] = []
@@ -282,3 +421,24 @@ class DatasetLoader:
 
         logger.info("Class distribution: %s", distribution)
         return distribution
+
+
+if __name__ == "__main__":
+    import argparse
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+    parser = argparse.ArgumentParser(description="Dataset utility & precompute feature caching.")
+    parser.add_argument("--dataset_dir", default="dataset_large", help="Dataset directory.")
+    parser.add_argument("--cache_dir", default="features_cache", help="Directory to save precomputed feature caches.")
+    parser.add_argument("--precompute_cache", action="store_true", help="Precompute and save .npz feature caches.")
+    parser.add_argument("--force", action="store_true", help="Force recomputation even if cache exists.")
+    args = parser.parse_args()
+
+    loader = DatasetLoader(dataset_dir=args.dataset_dir, cache_dir=args.cache_dir)
+    if args.precompute_cache:
+        print(f"Precomputing feature cache for dataset: {args.dataset_dir} -> {args.cache_dir}")
+        loader.precompute_all_caches(force=args.force)
+        print("Feature cache precomputation COMPLETE!")
+    else:
+        print("DatasetLoader verified. Run with --precompute_cache to generate cache files.")
+

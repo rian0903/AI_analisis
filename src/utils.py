@@ -146,6 +146,16 @@ class GradCAM:
                 self._base_model = layer
                 break
 
+        # Models trained before preprocessing was embedded in the architecture
+        # do not have these layers. Keeping the fallback permits visualising
+        # old artefacts while new models use the correct MobileNetV2 scale.
+        try:
+            self._global_preprocess = self.model.get_layer("mobilenetv2_preprocess_global")
+            self._human_preprocess = self.model.get_layer("mobilenetv2_preprocess_human")
+        except ValueError:
+            self._global_preprocess = None
+            self._human_preprocess = None
+
         self._build_grad_model()
 
     def _build_grad_model(self) -> None:
@@ -176,7 +186,12 @@ class GradCAM:
             has_pose_in = keras.Input(shape=(1,), name="grad_has_pose_in")
 
             gap_g = self.model.get_layer("gap_global")(conv_in)
-            human_raw = self._base_model(human_in, training=False)
+            human_preprocessed = (
+                self._human_preprocess(human_in)
+                if self._human_preprocess is not None
+                else human_in
+            )
+            human_raw = self._base_model(human_preprocessed, training=False)
             gap_h = self.model.get_layer("gap_human")(human_raw)
             gated_h = self.model.get_layer("gated_human")([gap_h, has_human_in])
 
@@ -251,7 +266,12 @@ class GradCAM:
 
         with tf.GradientTape() as tape:
             if self._base_sub_model is not None and self._downstream_head is not None:
-                conv_outputs = self._base_sub_model(input_dict["input_global"])
+                global_preprocessed = (
+                    self._global_preprocess(input_dict["input_global"])
+                    if self._global_preprocess is not None
+                    else input_dict["input_global"]
+                )
+                conv_outputs = self._base_sub_model(global_preprocessed)
                 tape.watch(conv_outputs)
                 predictions = self._downstream_head([
                     conv_outputs,

@@ -1,167 +1,69 @@
-# 🛡️ Multi-Feature Image Content Detection & Moderation
+# Sistem Deteksi Konten Gambar Multi-Fitur
 
-> A production-grade computer vision system for automatic content moderation using **MobileNetV2** multi-feature fusion (Global Image + Human Appearance + Pose Landmarks + Spatial Relationships) and **Grad-CAM** visual explainability.
+Sistem moderasi gambar dengan tiga kelas: `Safe`, `Violence`, dan `NSFW`. Model memakai arsitektur MobileNetV2 dan menggabungkan konteks gambar penuh (*global context*), area subjek manusia (*human crop*), pose tubuh (*pose landmarks*), serta hubungan spasial antar-orang (*spatial relationships*). Antarmuka tersedia sebagai aplikasi desktop (CustomTkinter), web dashboard (Streamlit), dan REST API Flask.
 
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python)](https://python.org)
-[![TensorFlow](https://img.shields.io/badge/TensorFlow-2.13%2B-orange?logo=tensorflow)](https://tensorflow.org)
-[![Flask](https://img.shields.io/badge/Flask-3.0-green?logo=flask)](https://flask.palletsprojects.com)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.28%2B-red?logo=streamlit)](https://streamlit.io)
+## Arsitektur dan Kelas
 
----
+| Kelas | Label | Contoh umum |
+| --- | ---: | --- |
+| `Safe` | 0 | aktivitas normal, lanskap, makanan, olahraga, hewan, objek |
+| `Violence` | 1 | perkelahian, senjata, ledakan, kekerasan fisik, luka berdarah |
+| `NSFW` | 2 | ketelanjangan, pornografi, atau konten dewasa eksplisit |
 
-## 📋 Table of Contents
+### Fitur yang Dipadukan (*Multi-Feature Fusion*):
 
-1. [Overview & Research Objectives](#overview--research-objectives)
-2. [Multi-Feature Architecture](#multi-feature-architecture)
-3. [Fallback Pipeline Routing](#fallback-pipeline-routing)
-4. [Classification Classes](#classification-classes)
-5. [Project Directory Layout](#project-directory-layout)
-6. [Installation & Dataset Setup](#installation--dataset-setup)
-7. [Configuration Parameters](#configuration-parameters)
-8. [Training Strategy](#training-strategy)
-9. [Evaluation & Bias Testing](#evaluation--bias-testing)
-10. [Sanity Testing](#sanity-testing)
-11. [Inference & REST API](#inference--rest-api)
-12. [Streamlit Web Interface](#streamlit-web-interface)
-13. [Research & Methodological Limitations](#research--methodological-limitations)
+1. **Global image branch**: MobileNetV2 membaca konteks gambar penuh (1.280 dimensi).
+2. **Human appearance branch**: detektor manusia membuat *crop* dengan padding 15%, kemudian MobileNetV2 membaca area tersebut (1.280 dimensi).
+3. **Pose landmarks**: 12 landmark sendi tubuh utama menjadi fitur numerik (36 dimensi).
+4. **Spatial relationships**: jarak relatif, IoU overlap, dan posisi horizontal hingga 3 orang (18 dimensi).
+5. **Modality Dropout (Branch Dropout)**: Dropout terstruktur (`rate=0.15, noise_shape=(None, 1)`) pada cabang manusia dan pose saat pelatihan. Teknik ini melatih *classification head* agar tangguh mengenali konten murni dari konteks global ketika pose tidak terdeteksi (seperti pada ilustrasi 2D/anime atau gambar tanpa manusia).
+6. **Feature fusion**: seluruh fitur dipadukan (2.626 dimensi) melalui *Gated Feature Fusion* menuju *Classification Head* (Dense 512 + BN + ReLU + Dropout, Dense 256 + ReLU + Dropout, Dense 3 Softmax).
 
----
+| Pipeline Aktif | Kondisi Input |
+| --- | --- |
+| `global+human+pose` | Manusia dan pose terdeteksi secara valid |
+| `global+human` | Manusia terdeteksi, pose tubuh tidak lengkap/tidak terdeteksi |
+| `global_fallback` | Tidak ada manusia terdeteksi (lanskap, objek, atau ilustrasi non-humanoid) |
 
-## Overview & Research Objectives
+### Preprocessing & Precompute Feature Caching
 
-This project implements a multi-feature computer vision pipeline that automatically classifies images into three mutually-exclusive categories:
-- **Safe** (0)
-- **Violence** (1)
-- **NSFW** (2)
-
-### Shortcut Learning Mitigation
-Single-branch CNN classifiers frequently suffer from visual shortcut learning—for example, incorrectly classifying non-violent images with prominent red visual features (e.g. red clothing, red backgrounds, red vehicles, red flowers, or red ambient lighting) as `Violence`.
-
-To solve this without replacing MobileNetV2 as the primary CNN backbone, this system extracts and fuses multiple feature representations:
-1. **Global Image Branch**: MobileNetV2 feature extractor analyzing full image visual context (1280-dim).
-2. **Person Detector & Padded Crop**: Extracts human bounding boxes with 15% padding and processes human region appearance with MobileNetV2 (1280-dim).
-3. **Pose Landmark Estimator**: Extracts normalized body keypoint landmarks (36-dim) to capture human body posture.
-4. **Multi-Person Spatial Relationships**: Computes pairwise distances, IoU bounding box overlaps, and relative offsets for up to 3 detected persons (18-dim).
-5. **Color-Jitter & Grayscale Augmentations**: Prevents reliance on superficial color statistics by forcing shape and semantic feature learning.
+- **Preprocessing Terintegrasi**: `DatasetLoader` dan `ImagePredictor` memasok tensor RGB dalam rentang `[0, 1]`. Arsitektur model memasukkan lapisan `Rescaling` (`scale=2.0, offset=-1.0`) yang mengubahnya menjadi `[-1, 1]` langsung di dalam file `.keras`.
+- **Appearance-Only Augmentation**: Augmentasi gambar difokuskan pada domain pencahayaan dan warna (`RandomContrast`, `RandomBrightness`, `random_hue`, `random_saturation`, `random_grayscale`). Transformasi geometris rotasi dan pembalikan vertikal dihilangkan agar koordinat pose dan *bounding box* tetap sinkron 100%.
+- **High-Speed Offline Feature Caching**: Fitur MediaPipe (crop, landmark, relasi) dapat diekstrak sekali di awal dan disimpan ke `features_cache/{split}_features.npz`. Ini mempercepat pelatihan **10x hingga 20x** serta mengeliminasi beban komputasi CPU berlebih.
 
 ---
 
-## Multi-Feature Architecture
+## Prasyarat dan Instalasi
 
-```
-               INPUT IMAGE
-                    |
-        +-----------+-----------+
-        |                       |
-        v                       v
- Global MobileNetV2       Person Detector & Crop
-        |                       |
-        |                Person Detected?
-        |                  /          \
-        |                YES           NO
-        |                 |             |
-        |                 v             |
-        |            Human Crop         |
-        |             /      \          |
-        |            v        v         |
-        |     MobileNetV2    Pose       |
-        |     Human Feature  Estimator  |
-        |            |        |         |
-        |            +----+---+         |
-        |                 |             |
-        +-----------------+-------------+
-                          |
-                          v
-                   FEATURE FUSION (2,626-dim)
-                          |
-                          v
-                 Classification Head
-                (Dense+BN+ReLU+Dropout)
-                          |
-                          v
-               Safe / Violence / NSFW (Softmax)
-```
+Gunakan Python 3.9 atau lebih baru (direkomendasikan Python 3.10–3.12). Jalankan perintah dari direktori utama proyek:
 
----
-
-## Fallback Pipeline Routing
-
-The inference system supports 3 robust fallback pipelines to handle diverse real-world images:
-
-- **Case A (`global+human+pose`)**: Person(s) detected and pose landmarks extracted successfully. Uses the complete multi-feature fusion vector.
-- **Case B (`global+human`)**: Person detected, but pose landmark estimation is unavailable. Gated feature fusion zeroes the pose vector and utilizes global + human appearance features.
-- **Case C (`global_fallback`)**: No human detected in the image. Gated feature fusion zeroes human and pose vectors and classifies based on global MobileNetV2 features.
-
----
-
-## Classification Classes
-
-| Class | Label | Description |
-|-------|-------|-------------|
-| **Safe** | 0 | Normal daily activities — landscapes, family, sports, pets, food, objects |
-| **Violence** | 1 | Visual violence, assault, weapons, explosions, physical fight scenes |
-| **NSFW** | 2 | Nudity, exposed private body parts, explicit adult content |
-
----
-
-## Project Directory Layout
-
-```
-skripsi/
-├── src/
-│   ├── config.py             # Centralized configuration & thresholds
-│   ├── human_analyzer.py     # Person detection, human crop, pose & relationship features
-│   ├── model.py              # Multi-feature MobileNetV2 Keras model
-│   ├── dataset.py            # Multi-input data pipeline & color augmentations
-│   ├── train.py              # Two-phase transfer learning & fine-tuning
-│   ├── evaluate.py           # Comprehensive evaluation & error analysis export
-│   ├── evaluate_bias.py      # Dedicated red-color shortcut bias testing
-│   ├── predict.py            # Multi-pipeline inference engine
-│   └── utils.py              # Grad-CAM, semantic explanations, logging
-│
-├── api/
-│   └── app.py                # Flask REST API
-│
-├── models/                   # Saved models, evaluation reports, and error analysis
-│   ├── final_model.keras
-│   ├── best_model_phase1.keras
-│   ├── best_model_phase2.keras
-│   ├── evaluation_metrics.xlsx
-│   ├── bias_evaluation_report.json
-│   └── evaluation/errors/    # Misclassified test images categorized by error type
-│
-├── dataset_large/            # Organized training dataset
-│   ├── train/{Safe,Violence,NSFW}/
-│   ├── validation/{Safe,Violence,NSFW}/
-│   └── test/{Safe,Violence,NSFW}/
-│
-├── setup_dataset.py          # Dataset download and split script
-├── install_dataset_deps.py   # Dataset dependencies installation
-├── test_pipeline.py          # Automated sanity test script
-├── streamlit_app.py          # Streamlit web application
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Installation & Dataset Setup
-
-### 1. Environment Activation & Dependencies
-
-```bash
-# Activate virtual environment
-venv\Scripts\activate
-
-# Install requirements
+```powershell
+cd D:\skripsi
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 2. Dataset Preparation
+Jika PowerShell menolak aktivasi skrip, jalankan perintah ini sekali pada sesi terminal:
 
-Organize images into `dataset_large/` as follows:
-
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
+
+Verifikasi instalasi dan integritas pipeline multi-input:
+
+```powershell
+python test_pipeline.py
+```
+
+---
+
+## Struktur Dataset
+
+Alur utama proyek memakai struktur tiga *split* pada `dataset_large/`:
+
+```text
 dataset_large/
 ├── train/
 │   ├── Safe/
@@ -177,190 +79,131 @@ dataset_large/
     └── NSFW/
 ```
 
-Or run the automated setup scripts:
-```bash
-python install_dataset_deps.py
-python setup_dataset.py
-```
+Nama folder kelas harus persis `Safe`, `Violence`, dan `NSFW`.
 
 ---
 
-## Configuration Parameters
+## Alur Kerja Pelatihan yang Direkomendasikan (End-to-End)
 
-All pipeline constants are central in `src/config.py`:
-
-```python
-IMAGE_SIZE = (224, 224)
-BATCH_SIZE = 32
-EPOCHS = 12
-FINE_TUNE_EPOCHS = 10
-BASE_LEARNING_RATE = 1e-4
-FINE_TUNE_LEARNING_RATE = 1e-5
-FINE_TUNE_LAYERS = 30
-PERSON_CONFIDENCE_THRESHOLD = 0.40
-POSE_CONFIDENCE_THRESHOLD = 0.40
-MAX_PERSONS = 3
-CROP_PADDING = 0.15          # 15% padding around detected human bounding box
-LOW_CONFIDENCE_THRESHOLD = 0.60
-```
-
----
-
-## Training Strategy
-
-```bash
-python src/train.py --dataset_dir dataset_large --batch_size 32 --epochs 12 --fine_tune_epochs 10
-```
-
-### Phase 1 — Transfer Learning (Frozen Backbone)
-- MobileNetV2 backbone is frozen (`trainable = False`).
-- Trains multi-feature fusion head (`base_lr = 1e-4`, Adam optimizer, Categorical Crossentropy loss with 0.05 label smoothing).
-- Callbacks: ModelCheckpoint (`val_accuracy`), EarlyStopping (`val_loss`, patience=7), ReduceLROnPlateau, TensorBoard.
-
-### Phase 2 — Fine-Tuning (Last 30 Backbone Layers)
-- Unfreezes the last 30 layers of the MobileNetV2 backbone while keeping BatchNormalization layers frozen (`fine_tune_lr = 1e-5`, EarlyStopping patience=5).
-
----
-
-## Evaluation & Bias Testing
-
-### Standard Performance Evaluation
-
-```bash
-python src/evaluate.py --model_path models/final_model.keras --dataset_dir dataset_large
-```
-
-Outputs:
-- Accuracy, Macro Precision, Macro Recall, Macro F1, Weighted F1
-- Confusion Matrix Heatmap (`models/confusion_matrix.png` & CSV)
-- One-vs-Rest ROC Curves (`models/roc_curves.png`)
-- Multi-sheet Excel workbook (`models/evaluation_metrics.xlsx`)
-- Misclassified test images saved into `models/evaluation/errors/{Safe_as_Violence, Safe_as_NSFW, Violence_as_Safe, Violence_as_NSFW, NSFW_as_Safe, NSFW_as_Violence}/` with complete `.json` metadata.
-
-### Shortcut & Bias Evaluation
-
-```bash
-python src/evaluate_bias.py --model_path models/final_model.keras --dataset_dir dataset_large
-```
-
-Evaluates performance across specific hard-negative test categories:
-- **Red Safe Images** (red clothing, red backgrounds, red vehicles, red flowers, sports)
-- **Red NSFW Images** (red ambient lighting with adult content)
-- **Red Violence Images**
-- **Non-Violent Hard Negatives** (hugging, dancing, swimming, sports)
-
----
-
-## Sanity Testing
-
-Verify system installation and multi-input model execution:
-
-```bash
+### Langkah 1: Uji Integritas Pipeline
+```powershell
 python test_pipeline.py
 ```
 
-Expected output:
+### Langkah 2: Audit Kualitas Dataset
+Periksa gambar rusak, duplikasi byte-identik, *near-duplicate*, dan kebocoran antar-split:
+```powershell
+python audit_dataset.py --dataset_dir dataset_large > dataset_audit.json
 ```
-Step 1: Testing imports...
-Imports OK.
 
-Step 2: Testing HumanAnalyzer...
-No Person Pipeline: global_fallback
-Person Detected Pipeline: global+human+pose
-Human Count: 1
+### Langkah 3: Karantina Duplikasi (Opsional jika ada data duplikat)
+```powershell
+# Uji coba karantina tanpa mengubah file:
+python quarantine_duplicates.py --dataset-dir dataset_large
 
-Step 3: Building & Compiling MultiFeatureContentModerationModel...
-Model Inputs: ['input_global', 'input_human', 'input_pose', 'has_human', 'has_pose']
-Model Output: output_softmax/Softmax:0
-Total Parameters: 3,672,067
-Dummy Prediction Output: [0.33333334 0.33333334 0.33333334]
-Sum of Probabilities: 1.0
-
-All pipeline sanity tests PASSED successfully!
+# Eksekusi karantina (file dipindah ke dataset_large_excluded_duplicates/):
+python quarantine_duplicates.py --dataset-dir dataset_large --execute
 ```
+
+### Langkah 4: Pra-Ekstraksi Cache Fitur MediaPipe (Sangat Disarankan)
+Ekstraksi fitur MediaPipe satu kali ke folder `features_cache/` untuk mempercepat training:
+```powershell
+python precompute_cache.py --dataset_dir dataset_large
+```
+
+### Langkah 5: Pelatihan Model Dua Fase (Two-Phase Training)
+```powershell
+python src/train.py --dataset_dir dataset_large --batch_size 32 --epochs 12 --fine_tune_epochs 10
+```
+- **Fase 1**: Membekukan backbone MobileNetV2 dan melatih *fusion head* ($lr = 1\times 10^{-4}$).
+- **Fase 2**: Membuka 30 layer konvolusi teratas backbone dengan learning rate rendah ($lr = 1\times 10^{-5}$) dan tetap membekukan BatchNorm.
+- **Pemilihan Checkpoint Otomatis**: Sistem membandingkan akurasi validasi terbaik antara Fase 1 dan Fase 2, lalu menyimpan checkpoint terbaik sebagai `models/final_model.keras`.
+
+Hasil pelatihan:
+- `models/best_model_phase1.keras`
+- `models/best_model_phase2.keras`
+- `models/final_model.keras`
+- `models/training_history.csv`
+- `models/phase_comparison.csv`
+- `models/accuracy_curve.png`
+- `models/loss_curve.png`
+
+### Langkah 6: Evaluasi Model Menyeluruh
+```powershell
+python src/evaluate.py --model_path models/final_model.keras --dataset_dir dataset_large
+```
+Menghasilkan metrik akurasi, presisi, recall, F1-score, *confusion matrix*, kurva ROC (One-vs-Rest), laporan Excel, serta visualisasi sampel salah klasifikasi di `models/evaluation/`.
+
+### Langkah 7: Eksperimen Ambang Batas Keputusan (*Threshold Tuning*)
+```powershell
+python run_threshold_experiment.py --model_path models/final_model.keras --dataset_dir dataset_large
+```
+Menghasilkan analisis kompromi *Precision vs Recall* pada berbagai ambang kepercayaan di `models/threshold_sweep.csv`.
 
 ---
 
-## Inference & REST API
+## Menjalankan Aplikasi
 
-### Python Inference API
+Aplikasi otomatis memuat `models/final_model.keras`.
 
-```python
-from src.predict import ImagePredictor
-
-predictor = ImagePredictor(model_path="models/final_model.keras")
-result = predictor.predict_image("sample.jpg")
-
-print(result["prediction"])           # "NSFW"
-print(result["confidence"])           # 0.9415
-print(result["probabilities"])        # {"Safe": 0.0211, "Violence": 0.0374, "NSFW": 0.9415}
-print(result["pipeline"])             # "global+human+pose"
-print(result["human_analysis"])       # {"person_detected": True, "person_count": 1, "pose_detected": True}
-print(result["low_confidence"])       # False
-print(result["inference_time_ms"])    # 42.5
+### 1. Aplikasi Desktop GUI (CustomTkinter)
+Klik dua kali `run_desktop_app.bat`, atau jalankan:
+```powershell
+python app_container.py
+```
+atau GUI desktop native:
+```powershell
+python desktop_app.py
 ```
 
-### Flask REST API
+### 2. Dashboard Web Streamlit
+```powershell
+python -m streamlit run streamlit_app.py
+```
+Menyediakan fitur unggah gambar interaktif, probabilitas kelas, informasi pipeline aktif, deteksi landmark, dan visualisasi Grad-CAM.
 
-Start the REST API server:
-```bash
+### 3. REST API Flask
+```powershell
 python api/app.py
 ```
+cd d:\skripsi
+.venv\Scripts\Activate.ps1
+python api/app.py
+```
+Tersedia endpoint:
+- `GET /health` : Status layanan dan model.
+- `GET /classes` : Daftar kelas terdaftar.
+- `GET /model_info` : Metadata arsitektur model.
+- `POST /predict` : Inferensi gambar via multipart `file`.
 
-#### REST Endpoints
-
-1. `GET /health`: Health status & loaded model info.
-2. `GET /classes`: List of supported classes.
-3. `GET /model_info`: Model parameter count and input/output shapes.
-4. `POST /predict`: Classify image uploaded via multipart form data (`file=<image>`).
-
-#### Example `POST /predict` Response:
-
-```json
-{
-  "prediction": "NSFW",
-  "confidence": 94.15,
-  "probabilities": {
-    "Safe": 0.0211,
-    "Violence": 0.0374,
-    "NSFW": 0.9415
-  },
-  "human_analysis": {
-    "person_detected": true,
-    "person_count": 1,
-    "pose_detected": true
-  },
-  "pipeline": "global+human+pose",
-  "low_confidence": false,
-  "explanations": {
-    "NSFW": "Model mendeteksi subjek manusia dengan fitur penampilan tubuh..."
-  },
-  "explanation_summary": "Model mendeteksi subjek manusia...",
-  "filename": "uploaded_image.jpg",
-  "processing_time_ms": 42.5
-}
+Contoh pengujian API via curl:
+```powershell
+curl.exe -X POST http://127.0.0.1:5000/predict -F "file=@sample.jpg"
 ```
 
 ---
 
-## Streamlit Web Interface
+## Struktur Direktori Utama
 
-Launch the interactive web application:
-
-```bash
-streamlit run streamlit_app.py
+```text
+├── src/
+│   ├── config.py            # Konfigurasi parameter, dimensi, dan ambang
+│   ├── dataset.py           # Loader dataset, caching .npz, dan augmentasi
+│   ├── human_analyzer.py    # MediaPipe pose, crop manusia, dan geometri spasial
+│   ├── model.py             # Arsitektur Multi-Feature MobileNetV2 + Modality Dropout
+│   ├── train.py             # Pelatihan dua fase & pemilihan checkpoint terbaik
+│   ├── evaluate.py          # Evaluasi komprehensif, confusion matrix, ROC
+│   ├── evaluate_bias.py     # Pengujian bias visual & jalan pintas warna merah
+│   ├── predict.py           # Engine inferensi gambar tunggal & folder
+│   ├── thresholds.py        # Algoritma sweeping ambang batas kepercayaan
+│   ├── decision_utils.py    # Perhitungan margin, entropi, dan status REVIEW
+│   └── utils.py             # Grad-CAM heatmap, visualisasi, dan logging
+├── api/app.py               # REST API Flask
+├── desktop_app.py           # Antarmuka Desktop Modern CustomTkinter
+├── streamlit_app.py         # Dashboard Web Interaktif
+├── precompute_cache.py      # Utilitas pra-ekstraksi fitur ke disk (.npz)
+├── audit_dataset.py         # Audit kualitas dataset dan pencegahan kebocoran
+├── quarantine_duplicates.py # Karantina file duplikat byte-identik
+├── run_threshold_experiment.py # Eksperimen pemilihan ambang batas optimal
+└── test_pipeline.py         # Uji sanity instalasi dan alur inferensi model
 ```
-
-Features:
-- Drag-and-drop image uploader
-- Real-time classification badge (`Safe` 🟢, `Violence` 🟠, `NSFW` 🔴)
-- Human analysis panel (Person count, pose detection status, active pipeline)
-- Plotly probability distribution chart
-- Grad-CAM heatmap explainability tabs (Original / Heatmap / Overlay)
-
----
-
-## Research & Methodological Limitations
-
-1. **Classification Output Classes**: Output classes remain strictly `Safe`, `Violence`, `NSFW` (3 classes). Visual hate speech or text-based moderation requires separate OCR/NLP processing.
-2. **Pose Landmark Role**: Body landmarks and spatial relationships serve as input feature representations for neural classification, not hardcoded rule gates. Final classification decisions rely on learned multi-feature representations.

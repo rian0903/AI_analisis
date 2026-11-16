@@ -1,0 +1,11 @@
+{
+  "sample_idx": 337,
+  "true_label": "Violence",
+  "predicted_label": "Safe",
+  "confidence": 0.4511,
+  "probabilities": {
+    "Safe": 0.451063,
+    "Violence": 0.43143,
+    "NSFW": 0.117507
+  }
+}

@@ -1,0 +1,44 @@
+Model: "MultiFeatureContentModerator"
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Layer (type)                ┃ Output Shape            ┃        Param # ┃ Connected to                 ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ input_global (InputLayer)   │ (None, 224, 224, 3)     │              0 │ -                            │
+│ input_human (InputLayer)    │ (None, 224, 224, 3)     │              0 │ -                            │
+│ mobilenetv2_preprocess_glo… │ (None, 224, 224, 3)     │              0 │ input_global[0][0]           │
+│ mobilenetv2_preprocess_hum… │ (None, 224, 224, 3)     │              0 │ input_human[0][0]            │
+│ input_pose (InputLayer)     │ (None, 54)              │              0 │ -                            │
+│ mobilenetv2_1.00_224        │ (None, 7, 7, 1280)      │      2,257,984 │ mobilenetv2_preprocess_glo…  │
+│ (Functional)                │                         │                │ mobilenetv2_preprocess_hum…  │
+│ pose_dense_64 (Dense)       │ (None, 64)              │          3,520 │ input_pose[0][0]             │
+│ gap_human                   │ (None, 1280)            │              0 │ mobilenetv2_1.00_224[1][0]   │
+│ (GlobalAveragePooling2D)    │                         │                │                              │
+│ has_human (InputLayer)      │ (None, 1)               │              0 │ -                            │
+│ pose_dropout (Dropout)      │ (None, 64)              │              0 │ pose_dense_64[0][0]          │
+│ has_pose (InputLayer)       │ (None, 1)               │              0 │ -                            │
+│ gated_human (Multiply)      │ (None, 1280)            │              0 │ gap_human[0][0],             │
+│                             │                         │                │ has_human[0][0]              │
+│ gated_pose (Multiply)       │ (None, 64)              │              0 │ pose_dropout[0][0],          │
+│                             │                         │                │ has_pose[0][0]               │
+│ gap_global                  │ (None, 1280)            │              0 │ mobilenetv2_1.00_224[0][0]   │
+│ (GlobalAveragePooling2D)    │                         │                │                              │
+│ modality_dropout_human      │ (None, 1280)            │              0 │ gated_human[0][0]            │
+│ (Dropout)                   │                         │                │                              │
+│ modality_dropout_pose       │ (None, 64)              │              0 │ gated_pose[0][0]             │
+│ (Dropout)                   │                         │                │                              │
+│ feature_fusion              │ (None, 2626)            │              0 │ gap_global[0][0],            │
+│ (Concatenate)               │                         │                │ modality_dropout_human[0][0],│
+│                             │                         │                │ modality_dropout_pose[0][0], │
+│                             │                         │                │ has_human[0][0],             │
+│                             │                         │                │ has_pose[0][0]               │
+│ dense_512 (Dense)           │ (None, 512)             │      1,345,024 │ feature_fusion[0][0]         │
+│ bn_1 (BatchNormalization)   │ (None, 512)             │          2,048 │ dense_512[0][0]              │
+│ relu_1 (Activation)         │ (None, 512)             │              0 │ bn_1[0][0]                   │
+│ dropout_1 (Dropout)         │ (None, 512)             │              0 │ relu_1[0][0]                 │
+│ dense_256 (Dense)           │ (None, 256)             │        131,328 │ dropout_1[0][0]              │
+│ relu_2 (Activation)         │ (None, 256)             │              0 │ dense_256[0][0]              │
+│ dropout_2 (Dropout)         │ (None, 256)             │              0 │ relu_2[0][0]                 │
+│ output_softmax (Dense)      │ (None, 3)               │            771 │ dropout_2[0][0]              │
+└─────────────────────────────┴─────────────────────────┴────────────────┴──────────────────────────────┘
+ Total params: 3,740,675 (14.27 MB)
+ Trainable params: 2,992,387 (11.42 MB)
+ Non-trainable params: 748,288 (2.85 MB)

@@ -76,6 +76,8 @@ class Trainer:
         fine_tune_lr: float = FINE_TUNE_LEARNING_RATE,
         fine_tune_layers: int = FINE_TUNE_LAYERS,
         seed: int = SEED,
+        cache_dir: Optional[str] = None,
+        use_cache: bool = True,
     ) -> None:
         self.dataset_dir = Path(dataset_dir)
         self.models_dir = Path(models_dir)
@@ -88,6 +90,8 @@ class Trainer:
         self.fine_tune_lr = fine_tune_lr
         self.fine_tune_layers = fine_tune_layers
         self.seed = seed
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.use_cache = use_cache
 
         tf.random.set_seed(seed)
         np.random.seed(seed)
@@ -334,13 +338,12 @@ class Trainer:
             image_size=self.image_size,
             batch_size=self.batch_size,
             seed=self.seed,
+            cache_dir=self.cache_dir,
+            use_cache=self.use_cache,
         )
         train_ds, val_ds, _test_ds = self._loader.get_datasets()
         class_weights = self._loader.compute_class_weights()
-        # Apply safety-weighted penalty for NSFW and Violence to completely eliminate false negatives
-        class_weights[1] = round(class_weights.get(1, 1.0) * 1.25, 4)
-        class_weights[2] = round(class_weights.get(2, 1.0) * 1.45, 4)
-        logger.info("Optimized safety class weights: %s", class_weights)
+        logger.info("Standard balanced class weights: %s", class_weights)
         logger.info("Class distribution: %s", self._loader.get_class_distribution())
 
         self._content_model = ContentModerationModel()
@@ -356,8 +359,26 @@ class Trainer:
         self._plot_training_curves(self._history_phase1, self._history_phase2)
         self._compare_phases(self._history_phase1, self._history_phase2)
 
+        # Select best model checkpoint between Phase 1 and Phase 2
+        phase1_acc = max(self._history_phase1.history.get("val_accuracy", [0.0]))
+        phase2_acc = max(self._history_phase2.history.get("val_accuracy", [0.0]))
+        logger.info("Best validation accuracy - Phase 1: %.4f | Phase 2: %.4f", phase1_acc, phase2_acc)
+
         final_path = self.models_dir / "final_model.keras"
-        self._content_model.get_model().save(str(final_path))
+        ckpt_phase2 = self.models_dir / "best_model_phase2.keras"
+        ckpt_phase1 = self.models_dir / "best_model_phase1.keras"
+
+        if phase2_acc >= phase1_acc and ckpt_phase2.exists():
+            logger.info("Phase 2 achieved higher or equal validation accuracy (%.4f). Using Phase 2 best checkpoint as final model.", phase2_acc)
+            best_model = keras.models.load_model(str(ckpt_phase2))
+            best_model.save(str(final_path))
+        elif ckpt_phase1.exists():
+            logger.info("Phase 1 achieved higher validation accuracy (%.4f vs %.4f). Using Phase 1 best checkpoint as final model.", phase1_acc, phase2_acc)
+            best_model = keras.models.load_model(str(ckpt_phase1))
+            best_model.save(str(final_path))
+        else:
+            self._content_model.get_model().save(str(final_path))
+
         logger.info("Final model saved to %s", final_path)
 
 
@@ -369,6 +390,8 @@ def main() -> None:
     parser.add_argument("--dataset_dir", default="dataset_large")
     parser.add_argument("--models_dir", default="models")
     parser.add_argument("--logs_dir", default="logs")
+    parser.add_argument("--cache_dir", default="features_cache", help="Path to precomputed features cache.")
+    parser.add_argument("--no_cache", action="store_false", dest="use_cache", help="Disable loading from precomputed cache.")
     parser.add_argument("--batch_size", type=int, default=BATCH_SIZE)
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--fine_tune_epochs", type=int, default=FINE_TUNE_EPOCHS)
@@ -382,6 +405,8 @@ def main() -> None:
         dataset_dir=args.dataset_dir,
         models_dir=args.models_dir,
         logs_dir=args.logs_dir,
+        cache_dir=args.cache_dir,
+        use_cache=args.use_cache,
         batch_size=args.batch_size,
         epochs=args.epochs,
         fine_tune_epochs=args.fine_tune_epochs,

@@ -116,24 +116,45 @@ class ContentModerationModel:
         has_human = keras.Input(shape=(1,), name="has_human")
         has_pose = keras.Input(shape=(1,), name="has_pose")
 
+        # DatasetLoader and ImagePredictor provide RGB tensors in [0, 1].
+        # ImageNet-pretrained MobileNetV2 expects [-1, 1], so make this
+        # conversion part of the saved model to guarantee identical training
+        # and inference preprocessing.
+        global_preprocessed = keras.layers.Rescaling(
+            scale=2.0, offset=-1.0, name="mobilenetv2_preprocess_global"
+        )(input_global)
+        human_preprocessed = keras.layers.Rescaling(
+            scale=2.0, offset=-1.0, name="mobilenetv2_preprocess_human"
+        )(input_human)
+
         # ----------------------------------------------------------
         # 3. Branch Feature Extractions
         # ----------------------------------------------------------
         # Global Image Branch
-        global_features = self._base_model(input_global, training=False)
+        global_features = self._base_model(global_preprocessed, training=False)
         global_features = keras.layers.GlobalAveragePooling2D(name="gap_global")(global_features)
 
         # Human Appearance Branch (gated by has_human)
-        human_features_raw = self._base_model(input_human, training=False)
+        human_features_raw = self._base_model(human_preprocessed, training=False)
         human_features_raw = keras.layers.GlobalAveragePooling2D(name="gap_human")(human_features_raw)
         human_features = keras.layers.Multiply(name="gated_human")(
             [human_features_raw, has_human]
         )
+        # Modality Dropout: randomly drops the entire human branch during training (rate=15%)
+        # to ensure the model remains robust when falling back to the global branch alone
+        # (crucial for 2D anime/illustrations and images without human subjects).
+        human_features = keras.layers.Dropout(
+            0.15, noise_shape=(None, 1), name="modality_dropout_human"
+        )(human_features)
 
         # Pose & Relationship Branch (gated by has_pose)
         pose_dense = keras.layers.Dense(64, activation="relu", name="pose_dense_64")(input_pose)
         pose_dense = keras.layers.Dropout(0.2, name="pose_dropout")(pose_dense)
         pose_features = keras.layers.Multiply(name="gated_pose")([pose_dense, has_pose])
+        # Modality Dropout on pose branch
+        pose_features = keras.layers.Dropout(
+            0.15, noise_shape=(None, 1), name="modality_dropout_pose"
+        )(pose_features)
 
         # ----------------------------------------------------------
         # 4. Feature Fusion
